@@ -1,0 +1,4 @@
+# Files larger than GitHub's 100 MiB per-file Git limit (distributed via Releases)
+/Hotkeys/Hotkeys.exe
+/Hotkeys/language/HY-MT.gguf
+/Hotkeys/tools/ffmpeg.exe

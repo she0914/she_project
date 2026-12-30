@@ -1,0 +1,29 @@
+{
+  "Screenshot": {
+    "Mods": 1,
+    "Key": 67,
+    "Empty": false,
+    "Valid": true
+  },
+  "Recording": {
+    "Mods": 1,
+    "Key": 86,
+    "Empty": false,
+    "Valid": true
+  },
+  "Pause": {
+    "Mods": 3,
+    "Key": 86,
+    "Empty": false,
+    "Valid": true
+  },
+  "SystemSound": true,
+  "Mic": true,
+  "Cursor": true,
+  "Gif": false,
+  "Floating": false,
+  "FloatX": null,
+  "FloatY": null,
+  "Fps": 30,
+  "SavedAtUtc": 639342262686202047
+}
