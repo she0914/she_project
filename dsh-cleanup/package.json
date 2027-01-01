@@ -1,0 +1,61 @@
+{
+  "name": "dsh-cleanup",
+  "version": "0.3.0",
+  "private": false,
+  "description": "DSH 清理插件：体检、归档式清理对话与孤儿附件、备份还原、对话上锁，一键全选与直接操作；删除/还原后立即同步侧栏。",
+  "license": "MIT",
+  "author": "she0914",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/she0914/she_project.git",
+    "directory": "dsh-cleanup"
+  },
+  "homepage": "https://github.com/she0914/she_project/tree/main/dsh-cleanup#readme",
+  "bugs": {
+    "url": "https://github.com/she0914/she_project/issues"
+  },
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "bundle",
+    "cleanup",
+    "storage"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "docs",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Cleanup",
+    "description": "Health checks, session and orphan cleanup, backup restore, and session locks. Actions run directly after selection with no typed confirmation; select all sessions, orphan attachments, or backups at once. The sidebar updates immediately after deleting or restoring sessions."
+  }
+}
