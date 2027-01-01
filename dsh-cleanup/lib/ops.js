@@ -7,14 +7,13 @@
  *   · 面板操作不再要求输入确认词，也不要求 confirmation 参数，选中后由界面直接调用；
  *   · 所有"删除"都是移动到 backups/，只有 deleteBackups 是真正销毁；
  *   · 受保护会话（内置保护 ∪ 用户上锁）永不删除；
- *   · 最近活跃的会话可以删除；宿主 archiveSession 仍会拒绝正在执行任务的会话；
+ *   · 先停止选中的任务，释放写入句柄，再备份并删除；
  *   · 最近 30 分钟改动过的孤儿附件仍不清理，判不出语料时拒绝清理孤儿附件；
- *   · 删除会话先调宿主 archiveSession，失败就不搬目录；搬失败则回滚归档。
- *   · 会话目录真正搬入备份后，通过 onSessionsRemoved 通知宿主/客户端刷新侧栏；
- *     归档阶段也全部提前到搬目录之前，避免半归档状态下客户端看到幽灵会话。
+ *   · 会话先备份，再由宿主删除历史及索引，最后通知侧栏。
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { deleteWithRegistry, reconcileBackups } from './session-delete.js'
 import {
   backupStamp, buildLiveCorpus, dirSize, dirSizeUnique, isDir, listBackups,
   listSessions, mb, readBackupManifest, readJson, registryIds, allSessionDirs,
@@ -69,8 +68,7 @@ function safeBackupDir(backupsDir, name) {
  * @param {string} options.dshHome DSH 数据根目录
  * @param {object} options.paths createPaths() 的结果
  * @param {string[]} [options.protectedSessionIds] 永不删除的会话 id
- * @param {object | null} [options.registry] 宿主 workspaceRegistry（可缺省）
- * @param {() => object | undefined} [options.getRegistry] 延迟取 registry（服务可能后到）
+ * @param {() => object | undefined} [options.getHost] 延迟取宿主会话服务
  * @param {() => number} [options.now]
  * @param {number} [options.freshMs]
  * @param {(mode: string) => Promise<any>} [options.scan] 扫描器（worker）；缺省时同步扫描
@@ -80,7 +78,7 @@ function safeBackupDir(backupsDir, name) {
  */
 export function createCleanupService(options) {
   const {
-    dshHome, paths, protectedSessionIds = [], registry = null, getRegistry,
+    dshHome, paths, protectedSessionIds = [], getHost = () => undefined,
     now = () => Date.now(), freshMs = FRESH_MS,
     scan = null, extraProtectedIds = [], locks = null,
     onSessionsRemoved = null,
@@ -103,9 +101,9 @@ export function createCleanupService(options) {
     try { return await fn() } finally { busy = null }
   }
 
-  function registryNow() {
-    const r = typeof getRegistry === 'function' ? getRegistry() : registry
-    return r && typeof r.archiveSession === 'function' ? r : null
+  async function repairSidebar() {
+    const host = getHost()
+    if (host) await withLock('repair_sidebar', () => reconcileBackups(paths, host, allProtection, onSessionsRemoved))
   }
 
   /** 跑一次扫描：优先 worker，缺省同步。 */
@@ -138,6 +136,8 @@ export function createCleanupService(options) {
     const liveIds = new Set(dirs.map((d) => d.id))
     const regIds = registryIds(paths)
     const ghosts = regIds.filter((id) => !liveIds.has(id))
+    const host = getHost()
+    const retained = host ? ghosts.filter(id => host.sessions.get(id)) : []
     const strays = dirs.map((d) => d.id).filter((id) => !regIds.includes(id))
     const protectedIds = [...protectedSet()]
     const protectedFound = protectedIds.filter((id) => liveIds.has(id))
@@ -158,13 +158,14 @@ export function createCleanupService(options) {
       },
       backups: { count: backups.length, bytes: backupBytes },
       reclaimableBytes: backupBytes + att.orphanBytes,
-      ghosts: { count: ghosts.length, ids: ghosts.slice(0, 20) },
+      ghosts: { count: ghosts.length, ids: ghosts.slice(0, 20), liveIds: retained.slice(0, 20) },
       strays: { count: strays.length, ids: strays.slice(0, 20) },
       protected: { ids: protectedIds, present: protectedFound },
       locks: { ids: lockedIds, present: lockedFound },
       warnings: [
         ...(att.scanned ? [] : ['没有会话或没有附件目录，孤儿附件无法判断']),
         ...(ghosts.length ? ['名单里有 ' + ghosts.length + ' 个幽灵条目（磁盘上已没有）'] : []),
+        ...(retained.length ? ['其中 ' + retained.length + ' 个仍由宿主持有，重启 DSH 后会重新核对旧清理备份。'] : []),
         ...(strays.length ? ['磁盘上有 ' + strays.length + ' 个游离会话（名单里没有）'] : []),
         ...(lockedIds.length > lockedFound.length
           ? ['锁名单里有 ' + (lockedIds.length - lockedFound.length) + ' 个对话在磁盘上找不到了（可以解锁清理）']
@@ -260,10 +261,13 @@ export function createCleanupService(options) {
     })
   }
 
-  /** 删除对话：归档 + 搬到 backups/。 */
-  async function deleteSessions(ids) {
+  /** 删除对话：备份后由宿主统一删除历史、归档、置顶和工作区引用。 */
+  async function deleteSessions(ids, { caller } = {}) {
     const wanted = Array.isArray(ids) ? [...new Set(ids.filter((x) => typeof x === 'string' && x))] : []
     if (!wanted.length) throw new CleanupRefusal('NO_IDS', '没有选中任何对话。')
+    if (caller && wanted.includes(caller)) {
+      return fail('SELF_DELETE', '工具不能在执行中等待自身关闭。请从左侧「清理」面板强制删除当前会话。')
+    }
 
     const result = await withLock('delete_sessions', async () => {
       const list = listSessions(paths)
@@ -290,101 +294,38 @@ export function createCleanupService(options) {
         return fail('NOTHING_TO_DO', '没有可删除的对话。', { skipped })
       }
 
-      const ts = backupStamp(now())
-      const backupDir = path.join(paths.backupsDir, 'session-cleanup-' + ts)
+      const host = getHost()
+      if (!host) return fail('DELETE_UNAVAILABLE', '宿主删除接口不可用，未删除或归档任何对话。')
+      fs.mkdirSync(paths.backupsDir, { recursive: true })
+      const backupDir = fs.mkdtempSync(path.join(paths.backupsDir, 'session-cleanup-' + backupStamp(now()) + '-'))
       const backupSessions = path.join(backupDir, 'sessions')
       fs.mkdirSync(backupSessions, { recursive: true })
       for (const f of [paths.workspaceJson, paths.projcacheJson]) {
         if (fs.existsSync(f)) fs.copyFileSync(f, path.join(backupDir, path.basename(f) + '.bak'))
       }
 
-      const reg = registryNow()
-      const alreadyArchived = new Set(archivedIdsSafe())
-      const failed = []
-      const warnings = []
-
       // 先把要搬的清单写进备份，万一中途崩溃还能按它人工还原
       const manifest = {
         kind: 'sessions',
         createdAt: new Date(now()).toISOString(),
         dshHome,
-        registry: reg ? 'workspaceRegistry' : 'file-fallback',
+        registry: 'workspaceRegistry.deleteSession',
         items: picked.map((s) => ({ id: s.id, bucket: s.bucket, title: s.title, sizeBytes: s.size, mtime: s.mtime })),
       }
       writeJsonAtomic(path.join(backupDir, 'manifest.json'), manifest)
 
-      // 阶段一：先把所有能归档的会话写进宿主归档集合，再动任何目录。
-      // 这样客户端收到归档增量后，不会出现"目录已搬走但还留在侧栏"的窗口。
-      const approved = []
-      for (const s of picked) {
-        if (!reg || alreadyArchived.has(s.id)) {
-          // 没有宿主 registry 时走后面的文件回退；已经在归档集合里的不重复调用。
-          approved.push({ session: s, newlyArchived: false })
-          continue
-        }
-        try {
-          await reg.archiveSession(s.id)
-          approved.push({ session: s, newlyArchived: true })
-        } catch (e) {
-          const active = e && (e.name === 'WorkspaceActiveSessionError' || e.code === 'WORKSPACE_ACTIVE_SESSION')
-          failed.push({
-            id: s.id,
-            title: s.title,
-            reason: active ? 'ACTIVE' : 'ARCHIVE_FAILED',
-            message: active ? '这个对话还有任务在跑，无法归档' : '归档失败：' + (e && e.message ? e.message : String(e)),
-          })
-        }
-      }
-
-      // 阶段二：只搬已经通过归档的会话。搬失败时只回滚本次新加的归档。
-      const moved = []
-      let freed = 0
-      for (const { session: s, newlyArchived } of approved) {
-        try {
-          fs.renameSync(s.dir, path.join(backupSessions, s.id))
-          freed += s.size
-          moved.push({ id: s.id, title: s.title })
-        } catch (e) {
-          // 搬不动就把归档退回去，不留半截
-          if (newlyArchived && reg && typeof reg.unarchiveSession === 'function') {
-            try { await reg.unarchiveSession(s.id) } catch { /* 尽力而为 */ }
-          }
-          failed.push({ id: s.id, title: s.title, reason: 'MOVE_FAILED', message: '移动失败：' + (e && e.message ? e.message : String(e)) })
-        }
-      }
-
-      // 没有 registry 服务时退回 CLI 的改文件方案；有 registry 就不碰名单
-      let restartRequired = false
-      if (!reg && moved.length) {
-        try {
-          const ws = readJson(paths.workspaceJson)
-          if (ws) {
-            const idset = new Set(moved.map((m) => m.id))
-            if (ws.global && Array.isArray(ws.global.archivedSessionIds)) {
-              ws.global.archivedSessionIds = ws.global.archivedSessionIds.filter((id) => !idset.has(id))
-            }
-            if (ws.tables && ws.tables.workspaces) {
-              for (const k of Object.keys(ws.tables.workspaces)) {
-                const w = ws.tables.workspaces[k]
-                if (Array.isArray(w.sessionIds)) w.sessionIds = w.sessionIds.filter((id) => !idset.has(id))
-              }
-            }
-            writeJsonAtomic(paths.workspaceJson, ws)
-            restartRequired = true
-            warnings.push('宿主没有 workspaceRegistry，已改为直接改名单：需要重启 DSH 才会稳定生效。')
-          }
-        } catch (e) {
-          warnings.push('名单更新失败：' + (e && e.message ? e.message : String(e)) + '（重启后可能又看到这些对话）')
-          restartRequired = true
-        }
-      }
+      const { moved, failed, warnings } = await deleteWithRegistry({
+        host, picked, byId, backupSessions, protectedIds: allProtection,
+      })
+      const freed = moved.reduce((sum, item) => sum + byId.get(item.id).size, 0)
 
       manifest.moved = moved.map((m) => m.id)
       manifest.failed = failed
-      writeJsonAtomic(path.join(backupDir, 'manifest.json'), manifest)
+      try { writeJsonAtomic(path.join(backupDir, 'manifest.json'), manifest) }
+      catch (e) { warnings.push('备份清单更新失败：' + e.message) }
 
       if (!moved.length) {
-        return fail('ALL_FAILED', '没有对话被移动。', { backupDir, failed, skipped })
+        return fail('ALL_FAILED', '没有删除任何对话。部分任务可能已停止。', { failed, skipped, warnings })
       }
       return ok({
         backupDir,
@@ -393,9 +334,9 @@ export function createCleanupService(options) {
         moved,
         failed,
         skipped,
-        restartRequired,
+        restartRequired: false,
         warnings,
-        message: '已把 ' + moved.length + ' 个对话移到备份（' + mb(freed) + '）。磁盘空间要删掉备份后才释放。',
+        message: '已备份并删除 ' + moved.length + ' 个对话（' + mb(freed) + '）。可在「备份」中还原。',
       })
     })
 
@@ -536,13 +477,20 @@ export function createCleanupService(options) {
         }
 
         if (restoredIds.length) {
-          const reg = registryNow()
+          const reg = getHost()?.registry
           if (reg && typeof reg.unarchiveSession === 'function') {
             for (const id of restoredIds) {
-              try { await reg.unarchiveSession(id) } catch (e) {
-                // 不在归档集合里会抛错，这不算失败
-                const msg = e && e.message ? e.message : String(e)
-                if (!/not archived|未归档|ENTRY_NOT_FOUND/i.test(msg)) warnings.push(id + ' 取消归档失败：' + msg)
+              try {
+                const origin = Object.entries(bak?.tables?.workspaces || {}).find(([, w]) => w.sessionIds?.includes(id))
+                if (origin) {
+                  const workspace = reg.get(origin[0])
+                  if (workspace) await workspace.attachSession(id)
+                  else warnings.push(id + ' 的原工作区已不存在。')
+                }
+                await reg.unarchiveSession(id)
+                if (bak?.global?.pinnedSessionIds?.includes(id)) await reg.pinSession(id)
+              } catch (e) {
+                warnings.push(id + ' 工作区恢复失败：' + e.message)
               }
             }
           } else if (bak) {
@@ -583,7 +531,7 @@ export function createCleanupService(options) {
       }
       return ok({
         backupDir: dir, restored, skipped, warnings,
-        message: '已还原 ' + restored.length + ' 项。重启 DSH 后侧边栏才会刷新。',
+        message: '已还原 ' + restored.length + ' 项。',
       })
     })
   }
@@ -618,6 +566,7 @@ export function createCleanupService(options) {
    * 上锁要求对话确实存在（防手滑写错 id）；解锁允许条目早已不存在，方便清理残留。
    */
   async function setLock(id, locked) {
+    if (busy) throw new CleanupRefusal('BUSY', '已有清理操作在进行，请稍后再修改锁。')
     if (typeof id !== 'string' || id.trim() === '') throw new CleanupRefusal('NO_ID', '缺少会话 id。')
     if (!locks || typeof locks.setLocked !== 'function') throw new CleanupRefusal('NO_LOCK_STORE', '锁名单不可用。')
     const target = id.trim()
@@ -646,7 +595,9 @@ export function createCleanupService(options) {
   return {
     dshHome, paths,
     health, sessions, orphans, backups,
-    deleteSessions, cleanOrphans, restoreBackup, deleteBackups,
+    deleteSessions, cleanOrphans, restoreBackup, deleteBackups, repairSidebar,
+    initiatorId: options.initiatorId || (() => undefined),
+    isBusy: () => !!busy,
     setLock,
     /** 当前运行时锁名单（供 /meta 与诊断）。 */
     lockIds,

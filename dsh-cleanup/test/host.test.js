@@ -7,21 +7,26 @@ import { Readable } from 'node:stream'
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { buildFixture, PROTECTED_ID } from './fixture.js'
+import { buildFixture, fixtureHost, PROTECTED_ID } from './fixture.js'
 import { apply, name as pluginName, VERSION } from '../index.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const CASES = path.join(HERE, '..', '_test', 'cases')
 
 /** 造一个最小 ctx：记录注入、工具、路由。 */
-function makeCtx() {
+function makeCtx(meta) {
+  const host = meta && fixtureHost(meta)
   const tools = []
   const routes = []
   const injected = []
   const events = []
   const ctx = {
     effect(fn) { const off = fn(); return typeof off === 'function' ? off : () => {} },
-    get() { return undefined },
+    get(key) { return host && ({ workspaceRegistry: host.registry, sessionPersistence: host.persistence, sessions: host.sessions })[key] },
+    parallel(event, { sessionIds }) {
+      assert.equal(event, 'workspace/session-stop')
+      return host.release(sessionIds)
+    },
     emit(...args) { events.push(args) },
     inject(deps, cb) {
       injected.push(deps)
@@ -71,7 +76,7 @@ function findRoute(routes, p) {
 
 test('apply() 注册两个工具与全部路由', async () => {
   assert.equal(pluginName, 'dsh-cleanup')
-  assert.equal(VERSION, '0.3.0')
+  assert.equal(VERSION, '0.4.0')
   const meta = buildFixture(path.join(CASES, 'host-mount'))
   const { ctx, tools, routes, injected } = makeCtx()
   apply(ctx, { dshHome: meta.dshHome, protectedSessionIds: [PROTECTED_ID] })
@@ -119,7 +124,7 @@ test('cleanup_apply 缺少 ids 时拒绝', async () => {
 
 test('cleanup_apply 仍保留 confirm:true 布尔同意门；同意后可直接删除最近活跃对话', async () => {
   const meta = buildFixture(path.join(CASES, 'host-tool-approved'))
-  const { ctx, tools, events } = makeCtx()
+  const { ctx, tools, events } = makeCtx(meta)
   apply(ctx, { dshHome: meta.dshHome, protectedSessionIds: [PROTECTED_ID] })
   const tool = tools.find((t) => t.name === 'cleanup_apply')
   const inspect = tools.find((t) => t.name === 'cleanup_inspect')
@@ -192,7 +197,7 @@ test('HTTP：GET health 正常；POST 缺自定义头被拒 403', async () => {
 
 test('HTTP：只传 ids 就直接删除最近活跃的对话并移入备份，还原同样直接执行', async () => {
   const meta = buildFixture(path.join(CASES, 'host-http-direct'))
-  const { ctx, routes, events } = makeCtx()
+  const { ctx, routes, events } = makeCtx(meta)
   apply(ctx, { dshHome: meta.dshHome, protectedSessionIds: [PROTECTED_ID] })
   const log = fs.readdirSync(path.join(meta.paths.bucketA, meta.ids.beta))[0]
   fs.utimesSync(path.join(meta.paths.bucketA, meta.ids.beta, log), new Date(), new Date())
@@ -264,7 +269,7 @@ test('HTTP：孤儿附件清理和永久删除备份无需确认字段，分别�
 
 test('HTTP：/set-lock 仍需自定义头与 JSON；上锁和解锁直接生效，保护规则不变', async () => {
   const meta = buildFixture(path.join(CASES, 'host-lock'))
-  const { ctx, routes } = makeCtx()
+  const { ctx, routes } = makeCtx(meta)
   apply(ctx, { dshHome: meta.dshHome, protectedSessionIds: [PROTECTED_ID] })
   const route = findRoute(routes, '/dsh-cleanup/api/set-lock')
   const post = (body, headers = {}) => makeReq({
@@ -323,7 +328,7 @@ test('HTTP：/set-lock 仍需自定义头与 JSON；上锁和解锁直接生效�
   await findRoute(routes, '/dsh-cleanup/api/meta').handler(makeReq(), res)
   const metaPayload = JSON.parse(res.body).data
   assert.deepEqual(metaPayload.lockedIds, [])
-  assert.equal(metaPayload.version, '0.3.0')
+  assert.equal(metaPayload.version, '0.4.0')
   assert.equal(metaPayload.freshMinutes, 30)
   assert.equal(Object.prototype.hasOwnProperty.call(metaPayload, 'recentSessionMinutes'), false)
 })

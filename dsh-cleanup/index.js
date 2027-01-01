@@ -11,9 +11,11 @@ import { createPaths, displayPath, resolveDshHome } from './lib/paths.js'
 import { createCleanupService, CleanupRefusal } from './lib/ops.js'
 import { createLockStore } from './lib/locks.js'
 import { createScanner } from './lib/scanner.js'
+import { releaseSelected } from './lib/release.js'
+import { onStartup } from './lib/startup.js'
 
 export const name = 'dsh-cleanup'
-export const VERSION = '0.3.0'
+export const VERSION = '0.4.0'
 
 /**
  * 「永不删除」名单的内置默认值。
@@ -138,7 +140,11 @@ function makeInspectTool(service) {
     async execute(args) {
       const limit = Number.isFinite(args.limit) && args.limit > 0 ? Math.min(Math.floor(args.limit), 500) : 50
       try {
-        if (args.action === 'health') return await service.health()
+        if (args.action === 'health') {
+          const result = await service.health()
+          result.data.version = VERSION
+          return result
+        }
         if (args.action === 'sessions') {
           const res = await service.sessions()
           if (res.ok) {
@@ -201,7 +207,7 @@ function makeApplyTool(service) {
     description:
       '破坏性操作：把数据移动到 DSH_HOME/backups（不是销毁），但会让对话从侧边栏消失、或让附件离开附件库。'
       + '调用前必须先用 cleanup_inspect 拿到准确 id/路径，并用 ask_user_question 征得用户明确同意；'
-      + 'confirm 必须为 true。动作：delete_sessions（归档并搬走对话，ids 必填）；'
+      + 'confirm 必须为 true。动作：delete_sessions（强制停止选中的任务并关闭会话，备份后从历史和侧栏删除，ids 必填，关联子对话也须明确选中）；'
       + 'clean_orphans（只处理明确列出的孤儿附件 relPaths，会连带同摘要的 file-objects 本体）；'
       + 'restore_backup（把某个备份搬回，name 必填）。没有“全选/全部”语义，禁止用它批量猜测。',
     parameters: {
@@ -231,7 +237,7 @@ function makeApplyTool(service) {
           if (!Array.isArray(args.ids) || !args.ids.length) {
             return { ok: false, code: 'NO_IDS', message: 'delete_sessions 需要 ids 数组，且不能为空。' }
           }
-          return await service.deleteSessions(args.ids)
+          return await service.deleteSessions(args.ids, { caller: service.initiatorId() })
         }
         if (args.action === 'clean_orphans') {
           if (!Array.isArray(args.relPaths) || !args.relPaths.length) {
@@ -263,14 +269,20 @@ export function apply(ctx, config) {
   // 用户在面板里上锁的名单；和 Config 的 protectedSessionIds 是两层（§13.6）
   const locks = createLockStore({ file: paths.locksFile })
 
-  /**
-   * 会话目录已经移入备份后，用宿主自己的 `api-session/removed` 事件通知前端：
-   * 客户端的会话列表 store 会立刻删掉这条摘要，不必等下次刷新或重启。
-   * 事件名与 dsh-api-session-controller 在 session/disposed 时发出的一致。
-   */
+  // 仅在宿主确认删除后补发移除摘要事件，兼顾没有处于 live 状态的会话。
   const notifySessionsRemoved = (id) => {
     if (typeof ctx.emit !== 'function') return
     ctx.emit('api-session/removed', id)
+  }
+
+  function getHost() {
+    const registry = ctx.get('workspaceRegistry')
+    const persistence = ctx.get('sessionPersistence')
+    const sessions = ctx.get('sessions')
+    if (typeof registry?.deleteSession !== 'function' || !persistence || !sessions || typeof ctx.parallel !== 'function') return
+    return { registry, persistence, sessions,
+      release: ids => releaseSelected(ctx, ids),
+    }
   }
 
   const service = createCleanupService({
@@ -278,15 +290,26 @@ export function apply(ctx, config) {
     paths,
     protectedSessionIds: cfg.protectedSessionIds,
     locks,
-    getRegistry: () => {
-      try { return ctx.get('workspaceRegistry') } catch { return undefined }
-    },
+    getHost,
+    initiatorId: () => ctx.get('agents')?.currentInitiator?.()?.id,
     freshMs: cfg.freshMinutes * 60 * 1000,
     scan: scanner.scan,
     onSessionsRemoved: notifySessionsRemoved,
   })
 
   ctx.effect(() => () => { void scanner.dispose() }, 'dsh-cleanup: scan worker')
+
+  if (path.relative(resolveDshHome(), dshHome) === '' && config?.pruneEmptyOnStartup !== false) {
+    ctx.inject(['agents', 'jobs'], scoped => {
+      scoped.effect(() => onStartup(scoped, dshHome, service.isBusy), 'dsh-cleanup: idle startup cleanup')
+    })
+  }
+
+  ctx.inject(['workspaceRegistry', 'sessionPersistence', 'sessions'], async () => {
+    if (path.relative(resolveDshHome(), dshHome) !== '') return
+    try { await service.repairSidebar() }
+    catch (e) { console.warn('[dsh-cleanup] 旧备份的侧栏索引同步失败：', e.message) }
+  })
 
   ctx.effect(() => {
     console.log('[dsh-cleanup] mounted; DSH_HOME =', displayPath(dshHome, dshHome))
@@ -337,7 +360,7 @@ export function apply(ctx, config) {
         protectedIds: cfg.protectedSessionIds,
         lockedIds: service.lockIds(),
         freshMinutes: cfg.freshMinutes,
-        registryAvailable: (() => { try { return typeof ctx.get('workspaceRegistry')?.archiveSession === 'function' } catch { return false } })(),
+        registryAvailable: !!getHost(),
       },
     })))
     routes.push(json('GET', '/health', () => service.health()))

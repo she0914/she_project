@@ -1,11 +1,11 @@
 # 开发笔记
 
-面向维护者，说明 **dsh-cleanup 0.3.0** 的实现。安装使用见 [README](../README.md)；上游原始设计背景见包内 `DESIGN.md`（历史参考，与当前实现冲突处以本笔记和 README 为准）。
+面向维护者，说明 **dsh-cleanup 0.4.0** 的实现。安装使用见 [README](../README.md)；上游原始设计背景见包内 `DESIGN.md`（历史参考，与当前实现冲突处以本笔记和 README 为准）。
 
 ## 1. 身份与兼容性
 
 ```text
-package.json  name: dsh-cleanup   version: 0.3.0
+package.json  name: dsh-cleanup   version: 0.4.0
 index.js      export const name = 'dsh-cleanup'
 HTTP 前缀     /dsh-cleanup/api/*
 client.js     window.__ModuleLoader__.load({ id: 'dsh-cleanup', ... })
@@ -31,12 +31,13 @@ client.js           Client 入口：清理页、工具卡片、会话列表刷�
 
 Client 模块只能 `require('react')`，不 import `@deepseek-ai/*`；Host 模块同样不 import 宿主包。颜色只用宿主主题变量。
 
-## 3. 删除链路（0.3.0 重点）
+## 3. 删除链路（0.4.0）
 
-`lib/ops.js` 的 `deleteSessions(ids)` 分两个阶段：
+`lib/ops.js` 的 `deleteSessions(ids)` 统一处理保护名单和备份清单，`lib/session-delete.js` 按组调用宿主：
 
-1. **归档阶段**：对每个通过保护检查、且磁盘存在的会话，若不在归档集合中则 `await registry.archiveSession(id)`。`WorkspaceActiveSessionError` 等失败记录为 `ACTIVE` / `ARCHIVE_FAILED`，该会话不进入搬迁阶段。已在归档集合里的会话不重复调用。
-2. **搬迁阶段**：只对归档通过的会话 `fs.renameSync` 到备份。移动失败时，若本次新加过归档则调用 `unarchiveSession` 回滚，并记录 `MOVE_FAILED`。
+1. 从 `sessionPersistence.list()` 和 `sessions.list()` 获取会话头，只沿 `subagent`、`side` 关系收集后代。所有成员必须已选、未锁且存储位置与备份来源一致。`lib/release.js` 发送 `workspace/session-stop`，再核对剩余 Agent 实例。0.4.0-rc.1 的 Web 控制器未公开 AgentHandle，因此兼容层匹配其父 Fiber 上唯一的 `agentLoop.scope(id)` 组合清理函数。它执行宿主原有的取消、排空、关闭、注销流程，不销毁共享 Fiber。该实现依赖 Cordis 内部元数据，升级后需复测；不能匹配时仅使用标准停止、等待和刷新，不强拆进程锁。
+2. 先复制完整记录（排除进程锁），再由 `workspaceRegistry.deleteSession` 删除整组及索引。失败不退回归档，部分失败时仅对确认已移除的成员通知前端。检查与删除不是一个原子事务。
+3. 挂载时根据已完成的备份清单核对旧索引，排除磁盘存在、在线、仍可从持久层读到及受保护的会话，再通过工作区接口解除失效关联、置顶和归档。不会删除任何备份。
 
 `onSessionsRemoved(id)` 只在 `result.ok` 且 `moved` 非空后逐项调用；回调异常被捕获并告警，不会把已经完成的删除报告为失败。`index.js` 传入的回调发出宿主标准事件：
 
@@ -51,13 +52,13 @@ ctx.emit('api-session/removed', id)
 `client.js` 的 `refreshHostSessions(ctx)` 通过 `ctx.get('sessions')`（退回 `ctx.sessions`）调用公开的 `sessions.refresh()`：
 
 - 删除：Host 推送 `api-session/removed` 是主路径；刷新是推送丢失、页面刚重连或宿主列表仍持有 live 会话时的兜底。
-- 还原：`restoreBackup` 把目录搬回并 `unarchiveSession`；Client 刷新后重新从 Host 取回摘要，侧栏立即恢复。
+- 还原：`restoreBackup` 把目录搬回，按原工作区 `attachSession`，取消归档并按需恢复置顶；Client 刷新后重新从 Host 取回摘要。
 
 `Panel.runAction` 在请求成功且 `kind` 为 `delete-sessions` 或 `restore-backup` 时先 `await refreshSessions()`，再刷新体检与当前标签页。刷新失败只告警，不覆盖操作结果。`refreshHostSessions` 被导出到 `internals` 供测试。
 
 ### 仍然存在的边界
 
-- 宿主没有 `workspaceRegistry` 时退回直接改 `workspace.json`，删除后仍提示重启；该模式不是正式 Web/Desktop 组合的主路径。
+- 宿主缺少原生删除接口时拒绝删除，不通过修改索引文件绕过宿主。
 - Agent 工具 `cleanup_apply` 的 `restore_backup` 没有对应面板的 Client 刷新；删除则会通过 Host 推送即时更新。
 - 已移动到备份的会话，其 projcache / 搜索派生数据库可能保留旧缓存文件，宿主忽略缺失的会话目录，不影响侧栏正确性。
 
@@ -68,7 +69,8 @@ ctx.emit('api-session/removed', id)
 - 全选纯函数：`selectableSessionIds`（排除 protected / locked，不看时间）、`selectableOrphanPaths`（排除 fresh）、`selectableBackupNames`（全部备份）、`toggleAllSelection`。
 - 上锁 / 解锁、孤儿清理、永久删除备份均直接执行，不要求确认词。
 - `cleanup_apply` 的 `confirm !== true` 仍返回 `NEED_USER_APPROVAL`。
-- 孤儿附件最近 30 分钟保护、保护名单、运行中会话被宿主拒绝等安全边界保持不变。
+- 运行中的会话不再跳过。保留最近 30 分钟孤儿附件保护和对话锁。跨进程占用在短暂重试后仍存在时明确报错。
+- 启动清理由 `lib/startup.js` 的一次性计时器触发。`jobs.list()` 不含有主作业，因此同时调用 `jobs.list(agent.id)` 核对各会话。停用插件会取消计时器和进行中的遍历。仅删除经核对的空目录。
 
 ## 5. 开发循环
 
@@ -76,11 +78,12 @@ ctx.emit('api-session/removed', id)
 node --test test/cleanup.test.js
 node --test test/host.test.js
 node --test test/client.test.js
+node --test test/startup.test.js
 ```
 
 - 测试只在包内 `_test/` 假 `DSH_HOME` 上运行。
 - 修改 `client.js`：刷新页面或等待 Client HMR；修改 Host：在插件管理里重新启用 / 重装或重启 DSH。
-- 安装后只读探针：`GET /dsh-cleanup/api/meta` 应返回 `version: "0.3.0"`、`freshMinutes: 30`，且没有 `recentSessionMinutes`。
+- 安装后只读探针：`GET /dsh-cleanup/api/meta` 应返回 `version: "0.4.0"`、`freshMinutes: 30`，且没有 `recentSessionMinutes`。
 
 ## 6. 发布流程
 
@@ -88,4 +91,4 @@ node --test test/client.test.js
 2. 在插件目录外生成 npm tarball：`npm pack --pack-destination <dist>`，得到 `dsh-cleanup-<version>.tgz`。
 3. 生成源码 zip：压缩包顶层目录为 `dsh-cleanup/`，不含 `_test/`、`node_modules/`、`.git/`。
 4. 将源码提交到 `she0914/she_project` 的 `dsh-cleanup/` 目录（默认分支 `main`）。
-5. 新建独立 tag / release（如 `dsh-cleanup-v0.3.0`，显示名称 `dsh-cleanup`），上传 tarball 与 zip，不修改已有的 `hotkeys-v1.2.2` 发行版或其资产。
+5. 建立与版本对应的独立 tag / release，上传 tarball 与 zip，核对资产后再移除过期的清理插件发行版，不修改其他项目。

@@ -1,26 +1,14 @@
 # dsh-cleanup
 
-[DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的本地存储清理插件：体检、归档式清理对话与孤儿附件、备份还原、对话上锁，全部收在左侧栏的「清理」页面里，同时向 Agent 提供 `cleanup_inspect` / `cleanup_apply` 两个工具。
+[DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的本地存储清理插件：体检、备份后删除对话、清理孤儿附件、备份还原、对话上锁。入口在左侧栏「清理」，同时提供 `cleanup_inspect` / `cleanup_apply` 两个工具。
 
-本项目基于 [st0pandg0/dsh-cleanup](https://github.com/st0pandg0/dsh-cleanup)（MIT）改进，保留原许可与署名。当前版本 **0.3.0**。
+本项目基于 [st0pandg0/dsh-cleanup](https://github.com/st0pandg0/dsh-cleanup)（MIT）改进，保留原许可与署名。当前版本 **0.4.0**。
 
 ## 安装
 
 要求：DSH 0.4.x（在 0.4.0-rc.1 上验证），Node ≥ 22.15。插件是源码即产物，无第三方依赖、无安装脚本。
 
-### 方式一：在 DSH 里用发行版 tarball 安装（推荐）
-
-在 DSH 的插件管理中选择 **Add plugin / 添加插件**，填入下面这个地址（或 `plugin_manager` 的 `install_bundle`）：
-
-```text
-https://github.com/she0914/she_project/releases/download/dsh-cleanup-v0.3.0/dsh-cleanup-0.3.0.tgz
-```
-
-卸载后重新安装同一地址即可恢复，不需要本地源码目录。
-
-### 方式二：下载 zip，解压后从本地目录安装
-
-到 [dsh-cleanup 发行版](https://github.com/she0914/she_project/releases/tag/dsh-cleanup-v0.3.0) 下载 `dsh-cleanup-0.3.0.zip`，解压得到 `dsh-cleanup/` 文件夹，然后在 DSH 的插件管理里选择 **Add plugin** 指向该文件夹，或：
+在插件管理的 **添加插件** 中选择本地 0.4.0 包，或解压源码包并指定 `dsh-cleanup/` 文件夹。也可以使用：
 
 ```js
 plugin_manager({ action: 'install_bundle', target: 'C:\\path\\to\\dsh-cleanup' })
@@ -28,26 +16,30 @@ plugin_manager({ action: 'install_bundle', target: 'C:\\path\\to\\dsh-cleanup' }
 
 安装后左侧栏「插件市场」下方出现「清理」入口即可使用。仓库源码位于 [she0914/she_project 的 dsh-cleanup 目录](https://github.com/she0914/she_project/tree/main/dsh-cleanup)。
 
-## 0.3.0 修复：清理后侧栏残留失效会话
+## 0.4.0：强制删除选中的对话
 
-**现象**：删除对话后，左侧会话记录仍然显示该对话；再点它，右侧报「历史加载失败：session "…" not found（session/not-found）」。
+在「清理 → 对话」勾选后点 **强制删除选中**。无需等待回复结束，也无需先退出当前会话。选中当前会话会立即中断它，包括正在生成的回复和工具调用。
 
-**原因**：插件删对话的做法是把会话目录移进备份，并让宿主把它加入归档集合；但前端会话列表保存的是另一份内存摘要。目录被移走后，前端没有收到失效通知，摘要仍留在侧栏，点击时宿主已经找不到会话文件。
+**注意**：宿主会停止后台任务、移除关联计划。还原只能恢复已保存的记录，不能恢复任务或计划，也不会撤销已执行的外部操作。即使后续备份或删除失败，已停止的任务也不会自动重启。
 
-**修复**：
+**执行顺序**：
 
-1. **先归档、再搬目录**：批量删除时先把所有待删会话写入宿主归档集合，全部成功后才开始搬目录；搬失败的会话只回滚本次新增的归档，不会出现「归档了一半、目录已经没了」的中间状态。
-2. **Host 主动推送移除事件**：会话真正移入备份后，Host 立即对每个被搬走的 id 发出宿主标准的 `api-session/removed` 事件。前端会话 store 收到后直接删除摘要，Agent 工具调用 `cleanup_apply` 删除时也同样生效。
-3. **Client 再刷新一次权威列表**：面板删除或还原成功后调用宿主公开的 `ctx.sessions.refresh()`，兜底覆盖推送丢失和还原后重新取回摘要；还原备份后侧栏也会立即恢复该会话，不必重启。
+1. **核对选择**：同时选中需要连带删除的子代理和旁支会话；缺选或已上锁时跳过该组。独立分叉与回退分支不随父会话删除。
+2. **停止并释放**：请求宿主停止任务，关闭选中会话的本地写入句柄，等待收尾后备份，再由 DSH 的 `workspaceRegistry.deleteSession` 同步删除历史、工作区、归档与置顶记录。需要 JSONL 存储与足够的备份空间。遇到延迟释放会自动重试。其他进程持续持锁、宿主不兼容或备份失败时保留原记录，不强拆文件锁或改用归档。
+3. **侧栏与还原**：删除后通知客户端，面板重新拉取会话列表。还原时重新挂接原工作区并恢复置顶状态。启动时只修复清理备份能证明已移走且磁盘和宿主都不存在的记录，保留备份。
 
-回归测试覆盖：先归档后搬迁的顺序、归档失败不通知前端、通知回调抛错不影响已完成的删除、删除/还原后调用刷新，以及刷新失败时的安全降级。
+## 启动时清理空文件夹
+
+默认在 DSH 宿主加载插件约 8 秒后检查一次。所有代理空闲、没有运行或正在停止的后台作业、插件没有其他清理操作时，才从最深层开始清理当前用户 `.dsh` 中的空目录；有任务或状态未知时跳过，扫描中变忙也会停止。不会周期性扫描。
+
+仅使用非递归的空目录删除，不删文件，不跟随符号链接或目录联接。跳过会话、备份、配置、存储、技能、运行时、插件自身状态、Git 和依赖目录，保留附件与缓存的基础目录。可配置 `pruneEmptyOnStartup: false` 关闭。自定义测试目录不会触发自动清理。
 
 ## 功能
 
 | 功能 | 说明 |
 |---|---|
 | 体检概览 | 对话数 / 占用、孤儿附件数 / 占用、备份数 / 占用、可回收空间与警告 |
-| 清理对话 | 选中或全选后点「删除选中」立即归档并移入 `$DSH_HOME/backups/`，可还原 |
+| 清理对话 | 点「强制删除选中」立即停止任务，备份到 `$DSH_HOME/backups/` 后删除，可还原记录 |
 | 清理孤儿附件 | 只搬没人引用的附件；`files/` 与同摘要的 `file-objects/` 本体联动，备份可还原 |
 | 备份管理 | 列出一键还原；「永久删除选中备份」是唯一不可恢复操作，会立即释放空间 |
 | 对话上锁 | 内置保护名单 + 面板运行时上锁两层保护，锁定与受保护对话不会被选中或删除 |
@@ -58,7 +50,7 @@ plugin_manager({ action: 'install_bundle', target: 'C:\\path\\to\\dsh-cleanup' }
 
 ### 直接操作的准确范围
 
-- **对话**：立即归档并移到备份，仍可还原。正在执行任务的会话会被宿主 `archiveSession` 拒绝（`ACTIVE`），不会搬目录。
+- **对话**：面板可强制删除当前运行中的对话。Agent 工具不能等待自身退出，请从面板操作当前对话。
 - **孤儿附件**：立即移到备份；最近 30 分钟内改动过的（`fresh`）仍受保护，`tmp/` 永不参与。
 - **备份**：还原或永久删除都立即执行；永久删除不可恢复，界面已明确标注。
 - **上锁 / 解锁**：点击即写入或移出 `$DSH_HOME/dsh-cleanup/locks.json`。
@@ -114,12 +106,13 @@ $DSH_HOME/
 ## 开发与测试
 
 ```bash
-node --test test/cleanup.test.js   # Host 服务/算法：标题、孤儿、备份、还原、归档顺序、通知回调、锁
+node --test test/cleanup.test.js   # Host 服务/算法：标题、孤儿、备份、还原、删除、通知、锁
 node --test test/host.test.js      # 路由与工具：直接操作、api-session/removed、还原、CSRF、Agent confirm 布尔门
 node --test test/client.test.js    # Client：注册、全选、词典、工具卡片、refreshHostSessions、清单资源
+node --test test/startup.test.js   # 启动空闲检测、目录边界、释放期间身份变化
 ```
 
-测试只在包内 `_test/` 的假 `DSH_HOME` 上操作自己构造的数据，不碰真实对话或附件。修改 `client.js` 后刷新页面或等 HMR；修改 `index.js` / `lib/*` 后需让宿主重新装载插件或重启 DSH。
+默认测试只在测试目录或临时目录操作自己构造的数据。另可在设置了 `DSH_INSTALL_DIR` 的桌面版随附 Node 环境中运行 `test/desktop.cjs`，加载原生会话服务并在临时目录复现占用、强制停止、还原和空闲清理，不需要模型请求。修改插件后需重新装载插件或重启 DSH。
 
 ## 目录
 
@@ -129,7 +122,10 @@ dsh-cleanup/
 ├── client.js           Client 入口：侧栏「清理」页、全选与直接操作、会话列表刷新、工具卡片
 ├── lib/
 │   ├── core.js         标题、孤儿引用、硬链接去重、备份清单等纯算法
-│   ├── ops.js          Host 服务：归档 → 搬迁 → 通知，其余清理逻辑
+│   ├── ops.js          Host 服务：备份、还原、通知，其余清理逻辑
+│   ├── session-delete.js  宿主删除、关联会话保护、旧索引修复
+│   ├── release.js      单会话运行任务与写入句柄释放
+│   ├── startup.js      启动时空闲清理空目录
 │   ├── locks.js        运行时锁名单
 │   ├── paths.js        DSH_HOME 解析与路径派生
 │   ├── scanner.js      worker 调度，失败降级同步
@@ -139,7 +135,7 @@ dsh-cleanup/
 ├── icon.svg            图标
 ├── docs/DEVELOPMENT.md 实现与维护笔记
 ├── LICENSE             上游 MIT 许可
-└── test/               假数据夹具与三组回归测试
+└── test/               假数据夹具、回归测试与桌面集成测试
 ```
 
 ## 已知限制
@@ -147,7 +143,7 @@ dsh-cleanup/
 1. 通过 Agent 工具 `cleanup_apply` 还原的会话，侧栏可能需要等下一次列表刷新或重开页面才出现；面板里的「还原」按钮会立即刷新。
 2. 上锁是插件级保护，拦不住 DSH 自身的归档或用户直接改文件系统。
 3. 附件清理依赖日志中的结构化摘要引用，无法判断语料时会拒绝而不是猜测。
-4. 正在执行任务的会话会被宿主归档接口拒绝；这是运行态保护，不是已移除的时间限制。
+4. 运行态检查与宿主删除不是原子操作，清理期间请勿同时对选中会话启动任务。
 
 ## 许可
 

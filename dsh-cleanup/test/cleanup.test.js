@@ -13,45 +13,25 @@ import { createCleanupService, CleanupRefusal, } from '../lib/ops.js'
 import { createLockStore } from '../lib/locks.js'
 import { createScanner } from '../lib/scanner.js'
 import { buildLiveCorpus, dirSize, listSessions, mb, scanAttachments } from '../lib/core.js'
-import { buildFixture, DIGEST, PROTECTED_ID } from './fixture.js'
+import { buildFixture, fixtureHost, DIGEST, PROTECTED_ID } from './fixture.js'
+import { readJson, registryIds } from '../lib/core.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const CASES = path.join(HERE, '..', '_test', 'cases')
 
-function fakeRegistry() {
-  const archived = new Set()
-  const calls = []
-  return {
-    calls,
-    archived,
-    async archiveSession(id) {
-      if (id === 'session-archive-broken') {
-        const e = new Error('active work')
-        e.name = 'WorkspaceActiveSessionError'
-        throw e
-      }
-      calls.push(['archive', id])
-      archived.add(id)
-    },
-    async unarchiveSession(id) {
-      calls.push(['unarchive', id])
-      archived.delete(id)
-    },
-  }
-}
-
-function makeCase(name, { emptyCorpus = false, registry, locks, onSessionsRemoved } = {}) {
+function makeCase(name, { emptyCorpus = false, locks, onSessionsRemoved } = {}) {
   const meta = buildFixture(path.join(CASES, name), { emptyCorpus })
   const paths = createPaths(meta.dshHome)
+  const host = fixtureHost(meta)
   const service = createCleanupService({
     dshHome: meta.dshHome,
     paths,
     protectedSessionIds: [PROTECTED_ID],
-    registry: registry === undefined ? fakeRegistry() : registry,
+    getHost: () => host,
     locks: locks === undefined ? createLockStore({ file: paths.locksFile }) : locks,
     onSessionsRemoved,
   })
-  return { meta, service, paths }
+  return { meta, service, paths, host }
 }
 
 const byId = (res, id) => res.data.items.find((x) => x.id === id)
@@ -104,11 +84,10 @@ test('孤儿判定：严格 sha256 匹配、硬链接不重复计数、tmp 不�
   assert.equal(att.orphanBytes, meta.expected.orphanBytes)
 })
 
-test('删除对话：归档 + 搬迁 + 清单；受保护会话被跳过', async () => {
-  const registry = fakeRegistry()
+test('备份后由宿主删除对话及置顶、工作区记录；受保护会话被跳过', async () => {
   const notified = []
-  const { meta, service } = makeCase('delete', { registry, onSessionsRemoved: (id) => { notified.push(id) } })
-  const before = fs.readFileSync(path.join(meta.paths.storages, 'workspace.json'), 'utf8')
+  const { meta, service, host, paths } = makeCase('delete', { onSessionsRemoved: (id) => { notified.push(id) } })
+  host.update(g => { g.pinnedSessionIds = [meta.ids.alpha] })
 
   const res = await service.deleteSessions(
     [meta.ids.alpha, meta.ids.beta, meta.ids.protected],
@@ -119,9 +98,7 @@ test('删除对话：归档 + 搬迁 + 清单；受保护会话被跳过', async
   assert.equal(res.data.skipped[0].reason, 'PROTECTED')
   assert.deepEqual(notified.slice().sort(), [meta.ids.alpha, meta.ids.beta].sort(), '只有真正移入备份的会话才通知前端')
 
-  // 归档调用正确
-  assert.deepEqual(registry.calls.filter((c) => c[0] === 'archive').map((c) => c[1]).sort(),
-    [meta.ids.alpha, meta.ids.beta].sort())
+  assert.deepEqual(host.calls, [meta.ids.alpha, meta.ids.beta])
 
   // 目录已搬走
   assert.equal(fs.existsSync(path.join(meta.paths.bucketA, meta.ids.alpha)), false)
@@ -137,8 +114,10 @@ test('删除对话：归档 + 搬迁 + 清单；受保护会话被跳过', async
   assert.equal(manifest.kind, 'sessions')
   assert.equal(manifest.items.length, 2)
 
-  // 用 registry 时不许改名单文件
-  assert.equal(fs.readFileSync(path.join(meta.paths.storages, 'workspace.json'), 'utf8'), before)
+  assert.equal(registryIds(paths).includes(meta.ids.alpha), false)
+  assert.deepEqual(readJson(paths.workspaceJson).global.pinnedSessionIds, [])
+  assert.deepEqual(readJson(paths.workspaceJson).global.archivedSessionIds, [meta.ids.gamma])
+  assert.equal(fixtureHost(meta).persistence.stat(meta.ids.alpha), undefined)
 
   // 还原闭环
   const restored = await service.restoreBackup(backupName)
@@ -146,32 +125,87 @@ test('删除对话：归档 + 搬迁 + 清单；受保护会话被跳过', async
   assert.equal(restored.data.restored.length, 2)
   assert.equal(fs.existsSync(path.join(meta.paths.bucketA, meta.ids.alpha)), true)
   assert.equal(fs.existsSync(path.join(meta.paths.bucketA, meta.ids.beta)), true)
-  assert.equal(registry.archived.size, 0, '还原时应取消归档')
+  assert.ok(registryIds(paths).includes(meta.ids.alpha))
+  assert.deepEqual(readJson(paths.workspaceJson).global.pinnedSessionIds, [meta.ids.alpha])
 })
 
-test('面板删除无需确认词：只传 ids 就直接归档并移入备份', async () => {
-  const registry = fakeRegistry()
-  const { meta, service } = makeCase('direct-delete', { registry })
+test('面板删除无需确认词：只传 ids 就直接备份并删除', async () => {
+  const { meta, service, host } = makeCase('direct-delete')
   const res = await service.deleteSessions([meta.ids.alpha])
   assert.equal(res.ok, true)
   assert.deepEqual(res.data.moved.map((x) => x.id), [meta.ids.alpha])
   assert.equal(fs.existsSync(path.join(meta.paths.bucketA, meta.ids.alpha)), false)
   assert.equal(fs.existsSync(path.join(res.data.backupDir, 'sessions', meta.ids.alpha)), true, '仍先移入备份')
-  assert.deepEqual(registry.calls, [['archive', meta.ids.alpha]])
+  assert.deepEqual(host.calls, [meta.ids.alpha])
 })
 
-test('已归档的会话也能删除（不重复调用归档接口）', async () => {
-  const calls = []
-  const registry = {
-    async archiveSession(id) { calls.push(id); throw new Error('already archived') },
-    async unarchiveSession() {},
-  }
-  const { meta, service } = makeCase('already-archived', { registry })
+test('已归档的会话也从归档和侧栏移除', async () => {
+  const { meta, service, host, paths } = makeCase('already-archived')
   assert.equal(byId(await service.sessions(), meta.ids.gamma).archived, true)
   const res = await service.deleteSessions([meta.ids.gamma])
   assert.equal(res.ok, true)
-  assert.deepEqual(calls, [], '已在归档集合里时不应再调用 archiveSession')
+  assert.deepEqual(host.calls, [meta.ids.gamma])
+  assert.deepEqual(readJson(paths.workspaceJson).global.archivedSessionIds, [])
+  assert.ok(!registryIds(paths).includes(meta.ids.gamma))
   assert.equal(fs.existsSync(path.join(meta.paths.bucketB, meta.ids.gamma)), false)
+})
+
+test('宿主缺少删除能力时不降级到归档或直接修改名单', async () => {
+  const { meta, paths } = makeCase('no-registry')
+  const service = createCleanupService({ dshHome: meta.dshHome, paths })
+  const before = readJson(paths.workspaceJson)
+  assert.equal((await service.deleteSessions([meta.ids.alpha])).code, 'DELETE_UNAVAILABLE')
+  assert.deepEqual(readJson(paths.workspaceJson), before)
+  assert.ok(fs.existsSync(path.join(meta.paths.bucketA, meta.ids.alpha)))
+})
+
+test('备份写入失败时不删除也不发布残缺备份', async t => {
+  const { meta, service, host } = makeCase('copy-failure')
+  t.mock.method(fs, 'cpSync', () => { throw new Error('disk full') })
+  const result = await service.deleteSessions([meta.ids.alpha])
+  assert.equal(result.data.failed[0].reason, 'BACKUP_FAILED')
+  assert.deepEqual(host.calls, [])
+  assert.ok(host.persistence.stat(meta.ids.alpha))
+  assert.equal((await service.backups()).data.items.filter(b => b.restorable).length, 1)
+})
+
+test('部分失败只通知已删除的成员；失败项不能还原覆盖原记录', async () => {
+  const seen = []
+  const { meta, service, host } = makeCase('partial', { onSessionsRemoved: id => seen.push(id) })
+  const { alpha, beta } = meta.ids
+  const original = host.registry.deleteSession
+  host.registry.deleteSession = async id => {
+    if (id === beta) throw new Error('locked by another process')
+    return original(id)
+  }
+  const result = await service.deleteSessions([alpha, beta])
+  assert.deepEqual(seen, [alpha])
+  assert.equal(result.data.failed[0].id, beta)
+  assert.ok(host.persistence.stat(beta))
+  assert.deepEqual(fs.readdirSync(path.join(result.data.backupDir, 'sessions')), [alpha])
+})
+
+test('修复旧索引需要备份凭据，不碰仍在线、已还原和无来源的幽灵项', async () => {
+  const seen = []
+  const { meta, paths, service, host } = makeCase('reconcile', { onSessionsRemoved: id => seen.push(id) })
+  const { alpha, gamma } = meta.ids
+  const dir = path.join(paths.backupsDir, 'session-cleanup-legacy')
+  fs.mkdirSync(path.join(dir, 'sessions'), { recursive: true })
+  fs.renameSync(path.join(meta.paths.bucketB, gamma), path.join(dir, 'sessions', gamma))
+  fs.mkdirSync(path.join(dir, 'sessions', alpha))
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ kind: 'sessions', dshHome: meta.dshHome, moved: [gamma, alpha] }))
+  host.live.set(gamma, { header: { id: gamma } })
+  await service.repairSidebar()
+  assert.deepEqual(seen, [])
+  host.live.clear()
+  await service.repairSidebar()
+  await service.repairSidebar()
+  assert.deepEqual(seen, [gamma])
+  assert.ok(!registryIds(paths).includes(gamma))
+  assert.ok(registryIds(paths).includes(alpha))
+  assert.ok(registryIds(paths).includes('session-ghost-0000'))
+  assert.deepEqual(readJson(paths.workspaceJson).global.archivedSessionIds, [])
+  assert.ok(fs.existsSync(path.join(dir, 'sessions', gamma)))
 })
 
 test('最近 5 分钟限制已移除：刚刚写过的对话也能直接删除', async () => {
@@ -191,53 +225,75 @@ test('最近 5 分钟限制已移除：刚刚写过的对话也能直接删除',
   assert.equal(fs.existsSync(path.join(res.data.backupDir, 'sessions', meta.ids.beta)), true)
 })
 
-test('归档被宿主拒绝时不搬目录', async () => {
-  const registry = fakeRegistry()
+test('运行中会话强制停止，未选择的任务不被打断', async () => {
   const notified = []
-  const { meta, service } = makeCase('archive-fail', { registry, onSessionsRemoved: (id) => { notified.push(id) } })
-  // 把 alpha 换成会触发 WorkspaceActiveSessionError 的 id
-  const dir = path.join(meta.paths.bucketA, meta.ids.alpha)
-  const broken = path.join(meta.paths.bucketA, 'session-archive-broken')
-  fs.renameSync(dir, broken)
-
-  const res = await service.deleteSessions(['session-archive-broken'])
-  assert.equal(res.ok, false)
-  assert.equal(res.code, 'ALL_FAILED')
-  assert.equal(res.data.failed[0].reason, 'ACTIVE')
-  assert.equal(fs.existsSync(broken), true, '归档失败时目录必须原地不动')
-  assert.deepEqual(notified, [], '归档失败、目录没动时绝不能通知前端移除')
+  const { meta, service, host } = makeCase('active', { onSessionsRemoved: (id) => { notified.push(id) } })
+  host.active.add(meta.ids.alpha)
+  host.active.add(meta.ids.beta)
+  host.live.set(meta.ids.alpha, { header: { id: meta.ids.alpha } })
+  const res = await service.deleteSessions([meta.ids.alpha])
+  assert.equal(res.ok, true)
+  assert.deepEqual([...host.active], [meta.ids.beta])
+  assert.deepEqual(host.calls, [meta.ids.alpha])
+  assert.deepEqual(notified, [meta.ids.alpha])
 })
 
-test('批量删除：先完成全部归档再搬目录；通知失败不影响已完成的删除', async () => {
-  const meta = buildFixture(path.join(CASES, 'archive-before-move'))
-  const paths = createPaths(meta.dshHome)
-  const order = []
-  const registry = {
-    async archiveSession(id) {
-      // 整批归档发生在任何目录被搬走之前：此时所有待删会话目录都还在。
-      for (const key of ['alpha', 'beta']) {
-        assert.equal(fs.existsSync(path.join(paths.sessionsRoot, '--C-dsh--', meta.ids[key])), true, '归档 ' + id + ' 时 ' + key + ' 应仍在原处')
-      }
-      order.push(id)
-    },
-    async unarchiveSession() { throw new Error('不应回滚') },
+test('延迟关闭后重试并使用最后写入的备份，失败尝试不产生重复副本', async () => {
+  const { meta, service, host } = makeCase('delayed-writer')
+  const original = host.registry.deleteSession
+  let tries = 0
+  host.registry.deleteSession = async id => {
+    if (++tries > 1) return original(id)
+    fs.writeFileSync(path.join(meta.paths.bucketA, id, 'final.txt'), 'drained')
+    throw Object.assign(new Error('busy'), { name: 'SessionAlreadyOwnedError' })
   }
+  const result = await service.deleteSessions([meta.ids.alpha])
+  assert.equal(tries, 2)
+  assert.equal(fs.readFileSync(path.join(result.data.backupDir, 'sessions', meta.ids.alpha, 'final.txt'), 'utf8'), 'drained')
+  assert.deepEqual(fs.readdirSync(path.join(result.data.backupDir, 'staging')), [])
+})
+
+test('外部持续占用时不伪报成功，不更改工作区和原始会话', async () => {
+  const { meta, service, paths, host } = makeCase('external-writer')
+  const before = readJson(paths.workspaceJson)
+  host.registry.deleteSession = async () => { throw Object.assign(new Error('busy'), { name: 'SessionAlreadyOwnedError' }) }
+  const result = await service.deleteSessions([meta.ids.alpha])
+  assert.equal(result.ok, false)
+  assert.equal(result.data.failed[0].reason, 'WRITER_HELD')
+  assert.deepEqual(readJson(paths.workspaceJson), before)
+  assert.ok(host.persistence.stat(meta.ids.alpha))
+})
+
+test('关联子对话必须同时选中且未锁；全组备份后只调用一次宿主删除，通知异常不丢后续通知', async () => {
   const notified = []
-  const service = createCleanupService({
-    dshHome: meta.dshHome,
-    paths,
-    protectedSessionIds: [PROTECTED_ID],
-    registry,
-    locks: createLockStore({ file: paths.locksFile }),
+  const { meta, service, paths, host } = makeCase('subtree', {
     onSessionsRemoved: (id) => {
       notified.push(id)
       if (notified.length === 1) throw new Error('listener down')
     },
   })
 
-  const res = await service.deleteSessions([meta.ids.alpha, meta.ids.beta])
+  const { alpha, beta, gamma } = meta.ids
+  host.lineage.set(beta, { origin: 'subagent', parentSession: alpha })
+  host.active.add(alpha)
+  host.active.add(beta)
+  host.lineage.set(gamma, { origin: 'rewind', parentSession: alpha })
+  assert.equal((await service.deleteSessions([alpha])).data.failed[0].reason, 'DEPENDENT_SESSION')
+  await service.setLock(beta, true)
+  assert.equal((await service.deleteSessions([alpha, beta])).ok, false)
+  assert.deepEqual([...host.active], [alpha, beta])
+  assert.deepEqual(host.calls, [])
+  await service.setLock(beta, false)
+  const original = host.registry.deleteSession
+  host.registry.deleteSession = id => {
+    const backup = fs.readdirSync(paths.backupsDir).find(name => fs.existsSync(path.join(paths.backupsDir, name, 'sessions', alpha)))
+    assert.ok(fs.existsSync(path.join(paths.backupsDir, backup, 'sessions', beta, 'session.v4.jsonl.zstd')))
+    return original(id)
+  }
+  const res = await service.deleteSessions([beta, alpha])
   assert.equal(res.ok, true)
-  assert.deepEqual(order.slice().sort(), [meta.ids.alpha, meta.ids.beta].sort(), '两个会话都先归档')
+  assert.deepEqual(host.calls, [alpha])
+  assert.ok(host.persistence.stat(gamma))
   assert.deepEqual(res.data.moved.map((x) => x.id).sort(), [meta.ids.alpha, meta.ids.beta].sort())
   assert.deepEqual(notified.slice().sort(), [meta.ids.alpha, meta.ids.beta].sort(), '即使第一个通知抛错，后面的会话仍会收到通知')
   assert.equal(fs.existsSync(path.join(paths.sessionsRoot, '--C-dsh--', meta.ids.alpha)), false)
@@ -347,8 +403,8 @@ test('worker 扫描与同步扫描结果一致', async () => {
   }
 })
 
-test('真实数据只读体检：不产生任何写入', async () => {
-  const realHome = process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.dsh') : null
+test('真实数据只读体检：不产生任何写入', { skip: !process.env.DSH_TEST_READONLY_HOME }, async () => {
+  const realHome = process.env.DSH_TEST_READONLY_HOME
   if (!realHome || !fs.existsSync(path.join(realHome, 'sessions'))) {
     return
   }
@@ -357,7 +413,6 @@ test('真实数据只读体检：不产生任何写入', async () => {
     dshHome: realHome,
     paths: createPaths(realHome),
     protectedSessionIds: [PROTECTED_ID],
-    registry: fakeRegistry(),
   })
   const health = await service.health()
   assert.equal(health.ok, true)
@@ -378,7 +433,6 @@ test('与 CLI --health 的数字对账（需要先跑 test/build-parity.js 和 C
     dshHome,
     paths: createPaths(dshHome),
     protectedSessionIds: [PROTECTED_ID],
-    registry: fakeRegistry(),
   })
   const health = await service.health()
   const text = fs.readFileSync(file, 'utf8')

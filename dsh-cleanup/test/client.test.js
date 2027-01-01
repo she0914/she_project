@@ -470,7 +470,7 @@ test('refreshHostSessions：调用 ctx.sessions.refresh()，失败或服务缺�
 test('package.json / locale / icon 符合宿主清单要求', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cleanup')
-  assert.equal(pkg.version, '0.3.0')
+  assert.equal(pkg.version, '0.4.0')
   assert.equal(pkg.type, 'module')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(pkg.dsh.client.platform, 'web')

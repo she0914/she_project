@@ -7,6 +7,60 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { allSessionDirs, pickNewestLog, readJson, writeJsonAtomic } from '../lib/core.js'
+import { createPaths } from '../lib/paths.js'
+
+// Simulate the DSH contract only within a synthetic fixture, including the
+// durable workspace state read by a new service after a restart.
+export function fixtureHost(meta) {
+  const paths = createPaths(meta.dshHome)
+  const calls = [], active = new Set(), lineage = new Map(), live = new Map()
+  function update(fn) {
+    const ws = readJson(paths.workspaceJson)
+    fn(ws.global, ws.tables.workspaces.ws1.sessionIds)
+    writeJsonAtomic(paths.workspaceJson, ws)
+  }
+  const remove = (list, id) => { if (list?.includes(id)) list.splice(list.indexOf(id), 1) }
+  const workspace = {
+    attachSession(id) { update((_, ids) => { if (!ids.includes(id)) ids.push(id) }) },
+    detachSession(id) { update((_, ids) => remove(ids, id)) },
+  }
+  const persistence = {
+    list: () => allSessionDirs(paths).map(({ id, dir }) => ({
+      header: { id, ...lineage.get(id) }, location: { kind: 'jsonl', path: pickNewestLog(dir) || path.join(dir, 'empty') },
+    })),
+    stat: id => persistence.list().find(s => s.header.id === id),
+  }
+  const registry = {
+    get: key => key === 'ws1' ? workspace : undefined,
+    unpinSession(id) { update(g => remove(g.pinnedSessionIds, id)) },
+    unarchiveSession(id) { update(g => remove(g.archivedSessionIds, id)) },
+    pinSession(id) { update(g => (g.pinnedSessionIds ||= []).push(id)) },
+    async deleteSession(id) {
+      calls.push(id)
+      const group = [id]
+      for (const parent of group) {
+        for (const [child, header] of lineage) {
+          if (header.parentSession === parent && ['subagent', 'side'].includes(header.origin)) group.push(child)
+        }
+      }
+      for (const member of group.slice().reverse()) {
+        const { dir } = allSessionDirs(paths).find(s => s.id === member)
+        if (!dir.startsWith(meta.root + path.sep) || !meta.root.includes(path.sep + '_test' + path.sep)) throw new Error('not a fixture')
+        fs.rmSync(dir, { recursive: true })
+        workspace.detachSession(member)
+        registry.unarchiveSession(member)
+        registry.unpinSession(member)
+        live.delete(member)
+      }
+      return group
+    },
+  }
+  return { calls, active, lineage, live, persistence, registry, update,
+    sessions: { get: id => live.get(id), list: () => [...live.values()], flush: async () => true },
+    release(ids) { for (const id of ids) { active.delete(id); live.delete(id) } },
+  }
+}
 
 const DAY = 24 * 60 * 60 * 1000
 const T0 = Date.parse('2026-01-01T00:00:00Z')

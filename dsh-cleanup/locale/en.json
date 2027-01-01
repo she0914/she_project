@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH Cleanup",
-    "description": "Health checks, session and orphan cleanup, backup restore, and session locks. Actions run directly after selection with no typed confirmation; select all sessions, orphan attachments, or backups at once. The sidebar updates immediately after deleting or restoring sessions."
+    "description": "Stop selected sessions and jobs, release writers, back up history and remove sessions from the sidebar and archive. Includes restore, session locks, health checks and orphan cleanup."
   }
 }

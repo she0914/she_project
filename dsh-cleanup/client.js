@@ -50,7 +50,7 @@ window.__ModuleLoader__.load({
       badgeLinked: '硬链接 · 不额外占空间',
       badgeRestorable: '可还原',
       protectedNote: '🔒 内置保护的对话永不删除（在 cordis.patch.yml 里配置）；「上锁」的对话同样不会被选中或删除。',
-      deleteSelected: '删除选中',
+      deleteSelected: '强制删除选中',
       cleanSelected: '清理选中',
       deleteBackupSelected: '永久删除选中备份',
       restore: '还原',
@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
       retry: '重试',
       running: '执行中…',
       resultTitle: '完成',
+      partialTitle: '部分完成',
       backupAt: '备份位置',
       movedCount: '已移动 {n} 项',
       freedLabel: '本次涉及',
@@ -75,11 +76,11 @@ window.__ModuleLoader__.load({
       close: '知道了',
       orphanNote: 'files/ 是 file-objects/ 的硬链接，单独搬它不释放空间；清理时会自动带上本体。',
       total: '共 {n} 项',
-      registryYes: '宿主归档接口可用',
-      registryNo: '宿主归档接口不可用（将退回改文件）',
+      registryYes: '会话删除接口可用',
+      registryNo: '会话删除接口不可用，已停用删除',
       selectAll: '全选',
       deselectAll: '取消全选',
-      selectAllSessionsHint: '全选会选中所有可删除的对话（包括最近活跃的对话）；内置保护和已上锁的对话不会被选中。',
+      selectAllSessionsHint: '会立即停止选中的任务、移除关联计划，备份后删除历史和侧栏记录。还原不会重启任务或计划。请同时选中关联子对话。',
       orphanSelectHint: '「全选」只选中可清理的附件；最近 30 分钟内改动过的附件、tmp/ 不会被清理。',
       backupSelectHint: '「全选」会选中当前所有备份；删除备份不可恢复，会立即释放磁盘空间。',
       staleHint: '列表可能已过期，建议重新体检。',
@@ -105,7 +106,7 @@ window.__ModuleLoader__.load({
       cardActionSessions: '对话列表',
       cardActionOrphans: '孤儿附件',
       cardActionBackups: '备份列表',
-      cardActionDelete: '删除对话',
+      cardActionDelete: '强制删除对话',
       cardActionClean: '清理孤儿附件',
       cardActionRestore: '还原备份',
       cardActionUnknown: '未知动作',
@@ -150,7 +151,7 @@ window.__ModuleLoader__.load({
       badgeLinked: 'Hard link · no extra space',
       badgeRestorable: 'Restorable',
       protectedNote: '🔒 Built-in protection is configured in cordis.patch.yml and never removable here; a locked session is also never selected or deleted.',
-      deleteSelected: 'Delete selected',
+      deleteSelected: 'Force delete selected',
       cleanSelected: 'Clean selected',
       deleteBackupSelected: 'Permanently delete selected backups',
       restore: 'Restore',
@@ -164,6 +165,7 @@ window.__ModuleLoader__.load({
       retry: 'Retry',
       running: 'Working…',
       resultTitle: 'Done',
+      partialTitle: 'Partially completed',
       backupAt: 'Backup location',
       movedCount: 'Moved {n} item(s)',
       freedLabel: 'Affected size',
@@ -175,11 +177,11 @@ window.__ModuleLoader__.load({
       close: 'Close',
       orphanNote: 'files/ are hard links of file-objects/; moving one alone frees nothing, so its object is included automatically.',
       total: '{n} item(s)',
-      registryYes: 'Host archive API available',
-      registryNo: 'Host archive API unavailable (falls back to file edits)',
+      registryYes: 'Session deletion available',
+      registryNo: 'Session deletion unavailable',
       selectAll: 'Select all',
       deselectAll: 'Deselect all',
-      selectAllSessionsHint: 'Select all selects every deletable session, including recently active ones; built-in protected and locked sessions stay unselected.',
+      selectAllSessionsHint: 'Stops work and removes associated schedules immediately, then backs up and deletes history and sidebar entries. Restoring does not restart jobs or schedules. Select related children too.',
       orphanSelectHint: 'Select all picks every cleanable attachment; attachments modified in the last 30 minutes and tmp/ are never cleaned.',
       backupSelectHint: 'Select all picks every listed backup; deleting a backup is irreversible and frees disk space immediately.',
       staleHint: 'This list may be stale. Re-check health.',
@@ -205,7 +207,7 @@ window.__ModuleLoader__.load({
       cardActionSessions: 'Sessions',
       cardActionOrphans: 'Orphans',
       cardActionBackups: 'Backups',
-      cardActionDelete: 'Delete sessions',
+      cardActionDelete: 'Force delete sessions',
       cardActionClean: 'Clean orphan attachments',
       cardActionRestore: 'Restore backup',
       cardActionUnknown: 'Unknown action',
@@ -253,7 +255,7 @@ window.__ModuleLoader__.load({
     /**
      * 让宿主会话列表 store 重新向 Host 拉取一次权威列表。
      *
-     * 插件删会话时是把目录移进备份，不会触发宿主的 session/disposed；
+     * 宿主执行删除并更新工作区后，重新拉取会话摘要；
      * 面板操作结束后调用当前 Client 的 ctx.sessions.refresh()：
      *   · 删除：已搬走的会话摘要从侧栏消失；
      *   · 还原：搬回的会话重新出现，不用重启或刷新整页。
@@ -527,6 +529,7 @@ window.__ModuleLoader__.load({
         })]
         const skipped = listOf(d.skipped)
         if (skipped) chips.push(substitute(t('cardSummarySkipped'), { n: skipped }))
+        if (listOf(d.failed)) chips.push(t('failedTitle') + ': ' + listOf(d.failed))
         return chips
       }
       if (action === 'restore_backup') {
@@ -578,6 +581,7 @@ window.__ModuleLoader__.load({
       const stateInfo = CARD_STATE[state] || CARD_STATE.preparing
 
       let message = payload && typeof payload.message === 'string' ? payload.message : ''
+      if (!message && typeof data?.message === 'string') message = data.message
       if (!message && state === 'failed' && rawResult) message = rawResult.split('\n')[0]
       if (!message && payload && typeof payload.code === 'string' && payload.code) message = payload.code
 
@@ -906,21 +910,27 @@ window.__ModuleLoader__.load({
           + (lastScan ? ' · ' + t('lastScanLabel') + ' ' + fmtTime(lastScan) : '')) : null,
       )
 
+      const partial = notice?.ok && (notice.data?.failed?.length || notice.data?.skipped?.length || notice.data?.warnings?.length)
       const noticeBanner = notice
         ? h('div', {
-          className: 'dshc-banner ' + (notice.ok ? 'dshc-banner-ok' : 'dshc-banner-err'),
+          className: 'dshc-banner ' + (partial ? 'dshc-warn' : notice.ok ? 'dshc-banner-ok' : 'dshc-banner-err'),
           role: 'status',
           'aria-live': 'polite',
         },
-          h('div', { className: 'dshc-banner-title' }, notice.ok ? t('resultTitle') : t('errorPrefix')),
-          h('div', null, notice.message || ''),
+          h('div', { className: 'dshc-banner-title' }, t(partial ? 'partialTitle' : notice.ok ? 'resultTitle' : 'errorPrefix')),
+          h('div', null, notice.message || notice.data?.message || ''),
           notice.data && notice.data.backupDir
             ? h('div', { className: 'dshc-dim' }, t('backupAt') + '：' + notice.data.backupDir)
             : null,
           notice.data && notice.data.restartRequired ? h('div', { className: 'dshc-warn' }, t('restartHint')) : null,
-          notice.data && notice.data.skipped && notice.data.skipped.length
-            ? h('div', { className: 'dshc-dim' }, t('skippedTitle') + '：' + notice.data.skipped.map((s) => s.reason).join(', '))
-            : null,
+          ...['failed', 'skipped'].map(key => {
+            const items = notice.data?.[key]
+            if (!items?.length) return null
+            return h('div', { key, className: 'dshc-warn' }, t(key + 'Title') + ' (' + items.length + ')',
+              ...items.slice(0, 5).map((s, i) => h('div', { key: i },
+                [s.title || s.id || s.relPath, s.message || s.reason].filter(Boolean).join('：'))))
+          }),
+          ...(notice.data?.warnings || []).slice(0, 5).map((text, i) => h('div', { key: i, className: 'dshc-warn' }, text)),
           h('div', { className: 'dshc-actions' }, h(Button, { variant: 'link', onClick: () => setNotice(null) }, t('close'))),
         )
         : null
@@ -974,7 +984,7 @@ window.__ModuleLoader__.load({
                   type: 'checkbox',
                   className: 'dshc-check',
                   checked: selSet.has(s.id),
-                  disabled: s.protected || s.locked,
+                  disabled: s.protected || s.locked || !!pending,
                   onChange: () => toggle(s.id),
                   'aria-label': s.title,
                 }),
@@ -1008,9 +1018,9 @@ window.__ModuleLoader__.load({
             h(Button, {
               variant: 'danger',
               onClick: deleteSelectedSessions,
-              disabled: !sel.length || !!pending,
+              disabled: !sel.length || !!pending || !meta?.registryAvailable,
             }, pending === 'delete-sessions' ? t('running') : t('deleteSelected') + '（' + sel.length + '）'),
-            h('span', { className: 'dshc-dim' }, t('selectAllSessionsHint')),
+            h('span', { className: 'dshc-warn' }, t('selectAllSessionsHint')),
           ),
           h('div', { className: 'dshc-dim' }, t('protectedNote')),
         )
