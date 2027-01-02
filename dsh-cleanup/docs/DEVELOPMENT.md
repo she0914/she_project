@@ -1,11 +1,11 @@
 # 开发笔记
 
-面向维护者，说明 **dsh-cleanup 0.4.0** 的实现。安装使用见 [README](../README.md)；上游原始设计背景见包内 `DESIGN.md`（历史参考，与当前实现冲突处以本笔记和 README 为准）。
+面向维护者，说明 **dsh-cleanup 0.4.1** 的实现。安装使用见 [README](../README.md)；上游原始设计背景见包内 `DESIGN.md`（历史参考，与当前实现冲突处以本笔记和 README 为准）。
 
 ## 1. 身份与兼容性
 
 ```text
-package.json  name: dsh-cleanup   version: 0.4.0
+package.json  name: dsh-cleanup   version: 0.4.1
 index.js      export const name = 'dsh-cleanup'
 HTTP 前缀     /dsh-cleanup/api/*
 client.js     window.__ModuleLoader__.load({ id: 'dsh-cleanup', ... })
@@ -21,6 +21,7 @@ client.js     window.__ModuleLoader__.load({ id: 'dsh-cleanup', ... })
 ```text
 index.js            Host 入口：工具 + 路由 + 宿主事件通知
 lib/ops.js          服务唯一实现（面板、Agent 工具共用）
+lib/remove.js       永久删除备份：清只读位 + 瞬时占用指数退避重试
 lib/core.js         纯算法（标题、孤儿、硬链接、备份清单）
 lib/locks.js        运行时锁名单
 lib/paths.js        DSH_HOME 与路径
@@ -31,7 +32,7 @@ client.js           Client 入口：清理页、工具卡片、会话列表刷�
 
 Client 模块只能 `require('react')`，不 import `@deepseek-ai/*`；Host 模块同样不 import 宿主包。颜色只用宿主主题变量。
 
-## 3. 删除链路（0.4.0）
+## 3. 删除链路（0.4.1）
 
 `lib/ops.js` 的 `deleteSessions(ids)` 统一处理保护名单和备份清单，`lib/session-delete.js` 按组调用宿主：
 
@@ -68,6 +69,7 @@ ctx.emit('api-session/removed', id)
 - 写请求门禁 `guardWrite`：`x-dsh-cleanup: 1`、`application/json`、拒绝 `Sec-Fetch-Site: cross-site`。
 - 全选纯函数：`selectableSessionIds`（排除 protected / locked，不看时间）、`selectableOrphanPaths`（排除 fresh）、`selectableBackupNames`（全部备份）、`toggleAllSelection`。
 - 上锁 / 解锁、孤儿清理、永久删除备份均直接执行，不要求确认词。
+- 永久删除备份先尽力清掉目录树中的只读位（仅 Windows，不跟随符号链接），再对 `EPERM`、`EBUSY`、`EACCES`、`ENOTEMPTY` 等可恢复冲突做指数退避重试：最多 10 次尝试，单次等待上限 1.5 秒，总等待约 9.75 秒。不可重试错误立即失败；次数耗尽后抛出最后一次错误，不伪报成功；`ENOENT` 视为已删除。`force: true` 只忽略不存在，不会重试，因此不能省略这一层。
 - `cleanup_apply` 的 `confirm !== true` 仍返回 `NEED_USER_APPROVAL`。
 - 运行中的会话不再跳过。保留最近 30 分钟孤儿附件保护和对话锁。跨进程占用在短暂重试后仍存在时明确报错。
 - 启动清理由 `lib/startup.js` 的一次性计时器触发。`jobs.list()` 不含有主作业，因此同时调用 `jobs.list(agent.id)` 核对各会话。停用插件会取消计时器和进行中的遍历。仅删除经核对的空目录。
@@ -79,11 +81,12 @@ node --test test/cleanup.test.js
 node --test test/host.test.js
 node --test test/client.test.js
 node --test test/startup.test.js
+node --test test/remove.test.js
 ```
 
 - 测试只在包内 `_test/` 假 `DSH_HOME` 上运行。
 - 修改 `client.js`：刷新页面或等待 Client HMR；修改 Host：在插件管理里重新启用 / 重装或重启 DSH。
-- 安装后只读探针：`GET /dsh-cleanup/api/meta` 应返回 `version: "0.4.0"`、`freshMinutes: 30`，且没有 `recentSessionMinutes`。
+- 安装后只读探针：`GET /dsh-cleanup/api/meta` 应返回 `version: "0.4.1"`、`freshMinutes: 30`，且没有 `recentSessionMinutes`。
 
 ## 6. 发布流程
 

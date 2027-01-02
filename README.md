@@ -22,9 +22,9 @@ GitHub 对单个 Git 文件有限制（超过 100 MiB 会被拒绝）。以下 3
 
 DeepSeek Harness（DSH）本地存储清理插件，源码与说明见 [dsh-cleanup/](https://github.com/she0914/she_project/tree/main/dsh-cleanup)。
 
-**直接下载使用：** 前往 [dsh-cleanup Release](https://github.com/she0914/she_project/releases/tag/dsh-cleanup-v0.4.0)：
-- 在 DSH 的插件管理中选择 **Add plugin**，填入发行版 `dsh-cleanup-0.4.0.tgz` 的下载地址即可安装；
-- 或下载 `dsh-cleanup-0.4.0.zip`，解压后在 DSH 中从本地目录安装；
+**直接下载使用：** 前往 [dsh-cleanup Release](https://github.com/she0914/she_project/releases/tag/dsh-cleanup-v0.4.1)：
+- 在 DSH 的插件管理中选择 **Add plugin**，填入发行版 `dsh-cleanup-0.4.1.tgz` 的下载地址即可安装；
+- 或下载 `dsh-cleanup-0.4.1.zip`，解压后在 DSH 中从本地目录安装；
 - 卸载插件后，可按同样方式随时重新安装。该发行版独立于 Hotkeys，不会修改 Hotkeys 的发行版与资产。
 ## 其他项目
 

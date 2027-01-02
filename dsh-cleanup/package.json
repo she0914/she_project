@@ -1,6 +1,6 @@
 {
   "name": "dsh-cleanup",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": false,
   "description": "DSH 清理插件：强制停止选中会话、释放写入占用，备份后同步删除历史、侧栏、归档与置顶记录。",
   "license": "MIT",

@@ -14,6 +14,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { deleteWithRegistry, reconcileBackups } from './session-delete.js'
+import { removePathWithRetry } from './remove.js'
 import {
   backupStamp, buildLiveCorpus, dirSize, dirSizeUnique, isDir, listBackups,
   listSessions, mb, readBackupManifest, readJson, registryIds, allSessionDirs,
@@ -547,7 +548,8 @@ export function createCleanupService(options) {
         const dir = safeBackupDir(paths.backupsDir, name)
         const bytes = dirSizeUnique(dir)
         try {
-          fs.rmSync(dir, { recursive: true, force: true })
+          // Windows 瞬时占用/只读属性会让 fs.rmSync 报 EPERM；带退避重试地永久删除。
+          await removePathWithRetry(dir)
           removed.push(name)
           freed += bytes
         } catch (e) {

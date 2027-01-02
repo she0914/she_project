@@ -369,6 +369,24 @@ test('永久删除备份：只传备份名就直接执行，只删备份、不�
   assert.equal(fs.existsSync(path.join(meta.paths.bucketA, meta.ids.alpha)), true)
 })
 
+test('永久删除备份：嵌套的只读附件对象也能一并销毁', async () => {
+  const { meta, service } = makeCase('delete-backup-readonly')
+  const name = 'orphan-attachments-2026-01-01T00-00-00'
+  const dir = path.join(meta.paths.backups, name)
+  const nested = path.join(dir, 'attachments', 'objects', 'bb')
+  fs.mkdirSync(nested, { recursive: true })
+  const objectFile = path.join(nested, DIGEST.orphanObject)
+  fs.writeFileSync(objectFile, 'readonly-object')
+  fs.chmodSync(objectFile, 0o444)
+  fs.writeFileSync(path.join(dir, 'manifest.json'), '{}')
+
+  const res = await service.deleteBackups([name])
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.data.removed, [name])
+  assert.equal(fs.existsSync(dir), false)
+  assert.equal(fs.existsSync(path.join(meta.paths.backups, 'session-cleanup-2026-01-01T00-00-00')), true, '其他备份不受影响')
+})
+
 test('体检数字自洽', async () => {
   const { meta, service } = makeCase('health')
   const res = await service.health()

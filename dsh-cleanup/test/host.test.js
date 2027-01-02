@@ -76,7 +76,7 @@ function findRoute(routes, p) {
 
 test('apply() 注册两个工具与全部路由', async () => {
   assert.equal(pluginName, 'dsh-cleanup')
-  assert.equal(VERSION, '0.4.0')
+  assert.equal(VERSION, '0.4.1')
   const meta = buildFixture(path.join(CASES, 'host-mount'))
   const { ctx, tools, routes, injected } = makeCtx()
   apply(ctx, { dshHome: meta.dshHome, protectedSessionIds: [PROTECTED_ID] })
@@ -328,7 +328,7 @@ test('HTTP：/set-lock 仍需自定义头与 JSON；上锁和解锁直接生效�
   await findRoute(routes, '/dsh-cleanup/api/meta').handler(makeReq(), res)
   const metaPayload = JSON.parse(res.body).data
   assert.deepEqual(metaPayload.lockedIds, [])
-  assert.equal(metaPayload.version, '0.4.0')
+  assert.equal(metaPayload.version, '0.4.1')
   assert.equal(metaPayload.freshMinutes, 30)
   assert.equal(Object.prototype.hasOwnProperty.call(metaPayload, 'recentSessionMinutes'), false)
 })

@@ -2,19 +2,25 @@
 
 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的本地存储清理插件：体检、备份后删除对话、清理孤儿附件、备份还原、对话上锁。入口在左侧栏「清理」，同时提供 `cleanup_inspect` / `cleanup_apply` 两个工具。
 
-本项目基于 [st0pandg0/dsh-cleanup](https://github.com/st0pandg0/dsh-cleanup)（MIT）改进，保留原许可与署名。当前版本 **0.4.0**。
+本项目基于 [st0pandg0/dsh-cleanup](https://github.com/st0pandg0/dsh-cleanup)（MIT）改进，保留原许可与署名。当前版本 **0.4.1**。
 
 ## 安装
 
 要求：DSH 0.4.x（在 0.4.0-rc.1 上验证），Node ≥ 22.15。插件是源码即产物，无第三方依赖、无安装脚本。
 
-在插件管理的 **添加插件** 中选择本地 0.4.0 包，或解压源码包并指定 `dsh-cleanup/` 文件夹。也可以使用：
+在插件管理的 **添加插件** 中选择本地 0.4.1 包，或解压源码包并指定 `dsh-cleanup/` 文件夹。也可以使用：
 
 ```js
 plugin_manager({ action: 'install_bundle', target: 'C:\\path\\to\\dsh-cleanup' })
 ```
 
 安装后左侧栏「插件市场」下方出现「清理」入口即可使用。仓库源码位于 [she0914/she_project 的 dsh-cleanup 目录](https://github.com/she0914/she_project/tree/main/dsh-cleanup)。
+
+## 0.4.1：修复 Windows 永久删除备份失败
+
+「永久删除选中备份」遇到 Windows 瞬时占用（`EPERM`、`EBUSY` 等）时不再一次失败就让整批中止。删除前会尽力清掉备份树里的只读属性（不跟随符号链接），随后对同一目录做指数退避重试，最多 10 次、总等待约 10 秒；不可重试的错误立即失败，重试耗尽后仍明确报错，不会伪报删除成功。
+
+附件对象常带只读属性，Windows 的杀毒、索引等程序也可能短暂持有目录句柄。修复前 `fs.rmSync` 默认不重试，一次瞬时冲突就会报错并保留全部备份；修复后这类瞬时冲突会被自动消化。
 
 ## 0.4.0：强制删除选中的对话
 
@@ -110,6 +116,7 @@ node --test test/cleanup.test.js   # Host 服务/算法：标题、孤儿、备�
 node --test test/host.test.js      # 路由与工具：直接操作、api-session/removed、还原、CSRF、Agent confirm 布尔门
 node --test test/client.test.js    # Client：注册、全选、词典、工具卡片、refreshHostSessions、清单资源
 node --test test/startup.test.js   # 启动空闲检测、目录边界、释放期间身份变化
+node --test test/remove.test.js    # 永久删除：只读位清理、瞬时 EPERM/EBUSY 重试、重试耗尽报错
 ```
 
 默认测试只在测试目录或临时目录操作自己构造的数据。另可在设置了 `DSH_INSTALL_DIR` 的桌面版随附 Node 环境中运行 `test/desktop.cjs`，加载原生会话服务并在临时目录复现占用、强制停止、还原和空闲清理，不需要模型请求。修改插件后需重新装载插件或重启 DSH。
@@ -123,6 +130,7 @@ dsh-cleanup/
 ├── lib/
 │   ├── core.js         标题、孤儿引用、硬链接去重、备份清单等纯算法
 │   ├── ops.js          Host 服务：备份、还原、通知，其余清理逻辑
+│   ├── remove.js       永久删除：清只读位、瞬时占用指数退避重试
 │   ├── session-delete.js  宿主删除、关联会话保护、旧索引修复
 │   ├── release.js      单会话运行任务与写入句柄释放
 │   ├── startup.js      启动时空闲清理空目录

@@ -15,7 +15,7 @@ import { releaseSelected } from './lib/release.js'
 import { onStartup } from './lib/startup.js'
 
 export const name = 'dsh-cleanup'
-export const VERSION = '0.4.0'
+export const VERSION = '0.4.1'
 
 /**
  * 「永不删除」名单的内置默认值。
